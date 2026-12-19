@@ -1,0 +1,25 @@
+{
+  "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
+  "name": "sqlite-graph-memory",
+  "displayName": "sqlite-graph-memory",
+  "version": "0.3.10",
+  "description": "Recall workflow for linked markdown notes using a separately configured sqlite-graph-memory MCP server. Instructions only: this plugin does not install or start a server. Requires an existing memory_recall tool and a previously built index.",
+  "author": {
+    "name": "Anton Dziatkovskii",
+    "url": "https://github.com/tonydzi"
+  },
+  "homepage": "https://github.com/tonydzi/sqlite-graph-memory",
+  "repository": "https://github.com/tonydzi/sqlite-graph-memory",
+  "license": "MIT",
+  "keywords": [
+    "memory",
+    "agent-memory",
+    "mcp",
+    "obsidian",
+    "wikilinks",
+    "graph-rag",
+    "sqlite"
+  ],
+  "privacyPolicyUrl": "https://github.com/tonydzi/sqlite-graph-memory/blob/main/PRIVACY.md",
+  "skills": "./skills/"
+}

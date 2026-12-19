@@ -1,0 +1,695 @@
+# -*- coding: utf-8 -*-
+"""brain_ask.py — vector retrieval + graph expansion + A/B harness over a markdown vault.
+
+Pipeline: e5-base dense retrieve (top-60, dedup by file) -> optional 1-hop wikilink
+graph expansion -> dense order (cross-encoder rerank only with --rerank) -> top-12.
+
+USAGE:
+  sgm-ask [options] [--] "question"
+  sgm-ask -h | --help | --version
+  sgm-ask -- "--help"                        # ask a question that starts with dashes
+  python brain_ask.py "question"              # vector-only (Direct memory)
+  python brain_ask.py --graph "question"      # vector + graph expansion (Associative)
+  python brain_ask.py --ab "question"         # run BOTH, diff, log to SQLite (ab_recall)
+  python brain_ask.py --ask "question"        # emit a context bundle for an LLM agent
+  python brain_ask.py --pool 15 --graph "q"   # override dense candidate pool size (default: 60)
+  python brain_ask.py --ppr --graph "question"  # + PageRank lane in the ORDERING (see ppr.py)
+  python brain_ask.py --rerank "question"     # opt in to the cross-encoder rerank (off by default)
+
+Config (env, all optional):
+  BRAIN_INDEX_DIR   dir holding the embedding index (default: ./index)
+  BRAIN_TOPK_RETRIEVE  dense candidate pool size before rerank (default: 60; CLI --pool overrides)
+  TURNSTATE_DB      SQLite db for A/B telemetry (default: ./turnstate.db)
+  BRAIN_ANSWER_OUT  file to mirror the answer into (default: ./_brain_answer.txt)
+  BRAIN_AB_JSON     if set, --ab also writes a structured JSON diff to this path
+  SGM_PPR=1         same as --ppr: fuse personalized PageRank over [[wikilinks]] with the
+                    reranker by RRF, reranker top 5 protected (off by default)
+  SGM_RERANK=1      same as --rerank. Off by default since 0.3.7: the mmarco cross-encoder
+                    lowered recall on long queries (DolphinBench Riley slice, 1000 sessions:
+                    R@5 0.61 dense vs 0.48 reranked); it still wins some short title queries.
+  SGM_NO_STAR_PROMPT=1  never print the one-time GitHub star line after --ab
+  SGM_CONFIG_DIR    where that line's once-per-machine marker lives
+                    (default: $XDG_CONFIG_HOME or ~/.config, /sqlite-graph-memory)
+"""
+import os, re, sys, pickle, datetime, sqlite3, time
+from pathlib import Path
+import numpy as np
+
+# Make stdout/stderr UTF-8 so non-ASCII notes never crash a Windows console.
+for _s in (sys.stdout, sys.stderr):
+    try: _s.reconfigure(encoding='utf-8')
+    except Exception: pass
+
+FEEDBACK_URL = 'https://github.com/tonydzi/sqlite-graph-memory/discussions/categories/ideas'
+INDEX_DIR = Path(os.getenv('BRAIN_INDEX_DIR', 'index'))
+AB_DB = Path(os.getenv('TURNSTATE_DB', 'turnstate.db'))
+EMB = INDEX_DIR / '_brain_e5.npy'
+META = INDEX_DIR / '_brain_e5_meta.pkl'
+E5_MODEL = 'intfloat/multilingual-e5-base'
+RERANK_MODEL = 'cross-encoder/mmarco-mMiniLMv2-L12-H384-v1'
+TOPK_RETRIEVE = 60
+TOPN = 12
+GHOPS, GMAX = 15, 40   # graph-expansion: expand from top-GHOPS hits, add at most GMAX neighbours
+
+# Known single-token product/tool names for the entity gate (see looks_like_entity).
+# Extend with the tools/projects that appear in YOUR vault.
+ENTITY_TOOLS = {'obsidian', 'syncthing', 'sqlite', 'telegram', 'whatsapp', 'n8n'}
+
+
+
+_EMBEDDINGS_HINT = (
+    "This step needs an embedding stack.\n"
+    "Light, no torch (~60 MB):  pip install 'sqlite-graph-memory[lite]'\n"
+    "Torch, for a GPU:          pip install 'sqlite-graph-memory[embeddings]'\n"
+    "The base install stays small on purpose: the graph half, the SQLite schema\n"
+    "and the turnstate memory work without it."
+)
+
+
+def backend(env=None):
+    """'onnx' or 'torch': which stack runs the two models.
+
+    SGM_BACKEND=onnx|torch forces one. Unset (auto): ONNX whenever the lite stack is
+    installed, because it starts in seconds where torch took 44 s just to import on a
+    CPU laptop (2026-11-01); otherwise sentence-transformers, as before. Both run the
+    same checkpoints, so an index built by one is searched correctly by the other.
+    """
+    env = os.environ if env is None else env
+    want = (env.get('SGM_BACKEND') or 'auto').strip().lower()
+    if want in ('onnx', 'torch'):
+        return want
+    return 'onnx' if _onnx().available() else 'torch'
+
+
+def _onnx():
+    try:
+        from sqlite_graph_memory import onnx_backend
+    except ImportError:                       # run as a loose script next to onnx_backend.py
+        import onnx_backend
+    return onnx_backend
+
+
+def _require_sentence_transformers():
+    """Import sentence_transformers, or exit with instructions.
+
+    Raises SystemExit (not ImportError) so the CLI prints one actionable line
+    rather than a traceback through site-packages.
+    """
+    try:
+        import sentence_transformers  # noqa: F401
+    except ModuleNotFoundError as exc:
+        if exc.name not in ("sentence_transformers", "torch"):
+            raise
+        raise SystemExit(_EMBEDDINGS_HINT) from exc
+    return sentence_transformers
+
+def pick_device():
+    # The ONNX path runs on CPU; importing torch here only to ask about CUDA was the
+    # 44-second stall the lite backend exists to remove.
+    if backend() == 'onnx':
+        return 'cpu'
+    try:
+        import torch
+        return 'cuda' if torch.cuda.is_available() else 'cpu'
+    except Exception:
+        return 'cpu'
+
+
+def looks_like_entity(q):
+    """True if the query is a NAME / tool / project lookup.
+
+    Why: in our A/B runs graph expansion helped THEME queries but hurt ENTITY queries
+    (a name pulls in every note that links to the person's card — mostly noise).
+    CONSERVATIVE: only fires when confident; on doubt returns False so graph stays ON.
+    Themes (lowercase common-noun phrases) never trip it; names/tools (capitalised /
+    CamelCase / snake_case / known tool token) do. Detection is query-side only."""
+    q = (q or '').strip()
+    toks = q.split()
+    if not toks or len(toks) > 5:
+        return False
+    for idx, t in enumerate(toks):
+        core = t.strip('«».,:;"\'()?!')
+        if not core:
+            continue
+        low = core.lower()
+        if low in ENTITY_TOOLS:        return True   # known product/project name
+        if '_' in low:                 return True   # snake_case tool name
+        if len(core) >= 4 and any(c.isupper() for c in core[1:]) and any(c.islower() for c in core):
+            return True                              # CamelCase (NotebookLM, PyTorch)
+        if core[:1].isupper() and (idx > 0 or len(toks) <= 2):
+            if not (core.isupper() and len(core) <= 3):   # ignore bare topic-acronyms (AI, RAG, DAO)
+                return True                          # proper noun (Feynman, Turing)
+    return False
+
+
+FENCED_CODE_RX = re.compile(r'(?:```[\s\S]*?```|~~~[\s\S]*?~~~)')
+INLINE_CODE_RX = re.compile(r'`+[^`\n]*`+')
+WIKILINK_RX = re.compile(r'\[\[([^\]\|#]+)')
+
+def links_in_text(t):
+    """Outgoing wikilink TARGETS in note text (alias/heading stripped, code ignored)."""
+    t = FENCED_CODE_RX.sub('', t)
+    t = INLINE_CODE_RX.sub('', t)
+    return [m.strip() for m in WIKILINK_RX.findall(t)]
+
+
+def read_for_links(path):
+    """Note text exactly as the graph hop reads it, or None if unreadable."""
+    try: return Path(path).read_text(encoding='utf-8', errors='ignore')
+    except Exception: return None
+
+
+def _links_in(path):
+    """Outgoing wikilink TARGETS in a note (alias/heading stripped, code fences ignored)."""
+    t = read_for_links(path)
+    return links_in_text(t) if t is not None else []
+
+
+FRONTMATTER_RX = re.compile(r'^---\r?\n(.*?)\r?\n---', re.DOTALL)
+SUPERSEDED_BY_RX = re.compile(r'^superseded_by\s*:\s*"?(.+?)"?\s*$', re.MULTILINE)
+
+
+def _superseded_links_in(path):
+    """The `superseded_by` TARGET(s) from a note's YAML frontmatter (issue #93).
+
+    Followed regardless of the entity gate: a query that trips looks_like_entity()
+    still needs to reach the replacement of an outdated note, even though general
+    wikilink expansion is gated off for that query."""
+    try: t = Path(path).read_text(encoding='utf-8', errors='ignore')
+    except Exception: return []
+    fm = FRONTMATTER_RX.match(t)
+    if not fm:
+        return []
+    m = SUPERSEDED_BY_RX.search(fm.group(1))
+    if not m:
+        return []
+    val = m.group(1).strip().strip('"').strip("'").strip()
+    if not val:
+        return []
+    links = [l.strip() for l in WIKILINK_RX.findall(val) if l.strip()]
+    return links if links else [val]
+
+
+
+# --------------------------------------------------------------------------- pipeline
+# The retrieval pipeline lives in these functions so that anything measuring it
+# (eval/run_eval.py) runs THE SAME CODE the agent runs, instead of a re-implementation
+# that quietly drifts from it. main() below is a CLI over them.
+
+def load_index(emb_path=None, meta_path=None):
+    """-> (embedding matrix, meta list). Defaults to the index BRAIN_INDEX_DIR points at."""
+    meta = pickle.loads(Path(meta_path or META).read_bytes())
+    emb = np.load(emb_path or EMB)
+    return emb, meta
+
+
+FALLBACK_NOTES = []   # filled by _try_onnx, printed at the top of the answer by _with_notes
+
+
+def _with_notes(text):
+    """Put fallback notes at the top of the answer. Through MCP the agent sees only the
+    answer, never stderr, so a silent fallback would hide the slow torch path (#89)."""
+    if not FALLBACK_NOTES:
+        return text
+    return '\n'.join(FALLBACK_NOTES) + '\n\n' + text
+
+
+def _try_onnx(kind):
+    """The ONNX model, or None to fall back to torch.
+
+    Only an auto-picked ONNX falls back: someone who already has the torch models cached
+    and gets onnxruntime from another package may be offline, with no ONNX files yet.
+    Their recall must keep working on torch. SGM_BACKEND=onnx raises instead.
+    """
+    if backend() != 'onnx':
+        return None
+    try:
+        return getattr(_onnx(), kind)()
+    except Exception as exc:
+        if (os.getenv('SGM_BACKEND') or '').strip().lower() == 'onnx':
+            raise
+        try:
+            import sentence_transformers  # noqa: F401
+        except ImportError:
+            raise exc
+        why = '%s: %s' % (type(exc).__name__, str(exc).splitlines()[0] if str(exc) else '')
+        sys.stderr.write('ONNX %s unavailable (%s); using torch\n' % (kind, why))
+        FALLBACK_NOTES.append('NOTE: the light ONNX %s failed to load (%s), so this recall ran '
+                              'on torch and was slower. Run sgm-doctor to see why.' % (kind, why))
+        return None
+
+
+def load_encoder(dev=None):
+    m = _try_onnx('Encoder')
+    if m is not None:
+        return m
+    _require_sentence_transformers()
+    from sentence_transformers import SentenceTransformer
+    return SentenceTransformer(E5_MODEL, device=dev or pick_device())
+
+
+def load_reranker(dev=None):
+    m = _try_onnx('CrossEncoder')
+    if m is not None:
+        return m
+    _require_sentence_transformers()
+    from sentence_transformers import CrossEncoder
+    return CrossEncoder(RERANK_MODEL, device=dev or pick_device())
+
+
+def query_sims(enc, emb, query):
+    """Cosine similarity of one query against every chunk. e5 wants the 'query: ' prefix."""
+    qv = enc.encode(['query: ' + query], normalize_embeddings=True,
+                    convert_to_numpy=True)[0].astype('float32')
+    return emb @ qv
+
+
+def retrieve_candidates(sims, meta, topk=TOPK_RETRIEVE):
+    """Dense retrieve -> best chunk per file -> top-K unique files (as chunk indices)."""
+    order, seen = [], set()
+    for i in np.argsort(-sims):
+        m = meta[i]
+        if m['path'] in seen: continue
+        seen.add(m['path']); order.append(int(i))
+        if len(order) >= topk: break
+    return order
+
+
+def _normalize_target(tgt):
+    """Normalize a wikilink target: backslashes to /, strip leading/trailing slashes and .md, lowercase."""
+    s = (tgt or '').strip().replace('\\', '/').strip('/')
+    if s.lower().endswith('.md'):
+        s = s[:-3].strip()
+    return s.lower()
+
+
+class _BasenameIndex(dict):
+    """Dict mapping lowercase filename stem -> chunk indices, with precomputed vault `root`."""
+    __slots__ = ('root',)
+
+    def __init__(self, *args, root='', **kwargs):
+        super().__init__(*args, **kwargs)
+        self.root = root
+
+
+def vault_root(meta):
+    """Common directory prefix of every chunk path in `meta`, computed once per index."""
+    paths = [Path(m['path']).as_posix() for m in meta]
+    try:
+        root = os.path.commonpath(paths) if len(paths) > 1 else ''
+    except ValueError:
+        root = ''
+    if root and any(p == root for p in paths):
+        root = Path(root).parent.as_posix()
+        if root == '.':
+            root = ''
+    return root
+
+
+def index_by_basename(meta):
+    """basename(no .md) -> meta indices, used to resolve [[wikilink]] targets to chunks."""
+    by_base = _BasenameIndex(root=vault_root(meta))
+    for j, mm in enumerate(meta):
+        by_base.setdefault(Path(mm['path']).stem.lower(), []).append(j)
+    return by_base
+
+
+def _resolve_target_chunks(tgt, by_base, meta, root=None):
+    """Resolve a wikilink target (`[[name]]`, `[[name.md]]`, or `[[folder/name]]`) to chunk indices.
+
+    For folder-qualified targets (`/` in normalized target), prefers exact vault-relative path
+    matches (`sub/c`) before falling back to deeper path-suffix matches (`other/sub/c`), matching
+    `vault_stats.build_graph`.
+    """
+    norm = _normalize_target(tgt)
+    if not norm:
+        return []
+    if '/' not in norm:
+        return by_base.get(norm, [])
+    stem = norm.rsplit('/', 1)[-1]
+    cands = by_base.get(stem, [])
+    if not cands:
+        return []
+    if root is None:
+        root = getattr(by_base, 'root', None)
+    if root is None:
+        root = vault_root(meta)
+    exact, suffix_matches = [], []
+    suffix = '/' + norm
+    for j in cands:
+        p = Path(meta[j]['path']).with_suffix('').as_posix()
+        rel = p[len(root):].lstrip('/').lower() if (root and p.startswith(root)) else p.lstrip('/').lower()
+        if rel == norm or p.lstrip('/').lower() == norm:
+            exact.append(j)
+        elif ('/' + rel).endswith(suffix) or ('/' + p.lower()).endswith(suffix):
+            suffix_matches.append(j)
+    return exact if exact else suffix_matches
+
+
+def expand_1hop(sims, meta, base_order, by_base=None, ghops=GHOPS, gmax=GMAX, root=None,
+                 only_superseded=False):
+    """Follow 1-hop OUTGOING wikilinks from the top vector hits and return the neighbour
+    chunks to ADD to the candidate set; the reranker decides whether they are relevant.
+
+    only_superseded=True follows only a note's superseded_by frontmatter target instead
+    of every wikilink (issue #93): the entity gate uses this to still reach a replacement
+    note while leaving general wikilink expansion gated off.
+
+    Bounded by ghops/gmax. CRASH-SAFETY: any failure returns [] and the caller degrades to
+    vector-only -- worst case you get the old result, never an empty or broken recall."""
+    added = []
+    if not base_order: return added
+    try:
+        by_base = by_base or index_by_basename(meta)
+        if root is None:
+            root = getattr(by_base, 'root', None)
+        if root is None:
+            root = vault_root(meta)
+        in_order = set(base_order)
+        for i in base_order[:ghops]:
+            targets = _superseded_links_in(meta[i]['path']) if only_superseded else _links_in(meta[i]['path'])
+            for tgt in targets:
+                idxs = _resolve_target_chunks(tgt, by_base, meta, root=root)
+                if not idxs: continue
+                best = max(idxs, key=lambda j: sims[j])   # best chunk of neighbour for THIS query
+                if best in in_order: continue
+                in_order.add(best); added.append(best)
+                if len(added) >= gmax: break
+            if len(added) >= gmax: break
+    except Exception as e:
+        sys.stderr.write(("graph-expansion fell back to vector (%s)" % e) + chr(10))
+        return []
+    return added
+
+
+def rerank_enabled(env=None, argv=None):
+    """True when the cross-encoder rerank is asked for (--rerank or SGM_RERANK=1). Default off."""
+    env = os.environ if env is None else env
+    argv = sys.argv[1:] if argv is None else argv
+    return '--rerank' in argv or str(env.get('SGM_RERANK', '')).strip() == '1'
+
+
+def rerank_candidates(ce, query, cand, meta, topn=TOPN, sims=None):
+    """Order candidate chunks -> [(chunk index, score)], best first.
+    ce=None (the default) keeps the dense e5 similarity from `sims`; a cross-encoder `ce`
+    rescores (query, title + snippet) pairs instead.
+    topn=None returns the whole list (the PPR fusion needs the tail)."""
+    if ce is None:
+        if sims is None:
+            raise ValueError('rerank_candidates: pass sims= when no cross-encoder is loaded')
+        sc = [float(sims[i]) for i in cand]
+    else:
+        pairs = [(query, meta[i]['title'] + '. ' + meta[i]['snippet']) for i in cand]
+        sc = ce.predict(pairs) if len(pairs) else []
+    return sorted(zip(cand, sc), key=lambda x: -x[1])[:topn]
+
+
+def _ppr():
+    try:
+        from sqlite_graph_memory import ppr
+    except ImportError:                       # run as a loose script next to ppr.py
+        import ppr
+    return ppr
+
+
+def ppr_enabled(env=None):
+    """True when SGM_PPR asks for the PageRank lane. Never raises."""
+    try:
+        return _ppr().enabled(env)
+    except Exception:
+        return False
+
+
+def ppr_lane(meta, sims, base_order):
+    """PPR file order for this query, or [] (lane off) on ANY failure, including import."""
+    try:
+        return _ppr().ppr_file_order(meta, sims, base_order)
+    except Exception as e:
+        sys.stderr.write('PPR lane fell back to reranker order (%s)\n' % str(e)[:140])
+        return []
+
+
+def fuse_ppr(ranked_full, meta, ppr_stems, topn=TOPN):
+    """Reranker list fused with the PPR order, top `topn`. Any failure: reranker top `topn`."""
+    try:
+        return _ppr().fuse_after_rerank(ranked_full, meta, ppr_stems, topn)
+    except Exception as e:
+        sys.stderr.write('PPR fusion fell back to reranker order (%s)\n' % str(e)[:140])
+        return list(ranked_full)[:topn]
+
+
+STAR_URL = 'https://github.com/tonydzi/sqlite-graph-memory'
+STAR_MARKER = 'star_prompt_shown'
+
+
+def _config_dir(env=None):
+    """Per-user config folder: SGM_CONFIG_DIR, else $XDG_CONFIG_HOME or ~/.config."""
+    env = os.environ if env is None else env
+    if env.get('SGM_CONFIG_DIR'):
+        return Path(os.path.expanduser(env['SGM_CONFIG_DIR']))
+    base = env.get('XDG_CONFIG_HOME') or os.path.join(os.path.expanduser('~'), '.config')
+    return Path(base) / 'sqlite-graph-memory'
+
+
+def maybe_star_prompt(stream=None, env=None, interactive=None):
+    """After a successful --ab run, ask for a star once per machine, on stderr.
+
+    Silent when SGM_NO_STAR_PROMPT is set (anything but '' or '0'), when CI is set
+    (anything but '', '0' or 'false'), when BRAIN_AB_JSON is set (a machine reads the
+    result), when stdout or stderr is not a terminal, or when the marker file exists.
+    The marker is created with O_EXCL, so two first runs at once print one line.
+    CRASH-SAFETY: any failure here is swallowed; the answer was already printed.
+    Returns True only if the line was printed.
+    """
+    env = os.environ if env is None else env
+    stream = sys.stderr if stream is None else stream
+    try:
+        if env.get('SGM_NO_STAR_PROMPT', '') not in ('', '0'):
+            return False
+        if env.get('CI', '').strip().lower() not in ('', '0', 'false'):
+            return False
+        if env.get('BRAIN_AB_JSON'):
+            return False
+        if interactive is None:
+            interactive = sys.stdout.isatty() and stream.isatty()
+        if not interactive:
+            return False
+        marker = _config_dir(env) / STAR_MARKER
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(str(marker), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            return False
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(time.strftime('%Y-%m-%d %H:%M:%S') + '\n')
+        try:
+            stream.write('\nIf the A/B diff above was useful, a star helps other people find it: '
+                         '%s (shown once; SGM_NO_STAR_PROMPT=1 silences it)\n' % STAR_URL)
+            stream.flush()
+        except Exception:
+            try: marker.unlink()          # the user never saw it: ask again next time
+            except Exception: pass
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _parse_pool(args, env=None):
+    """Extract optional `--pool N` / `--topk-retrieve N` (or BRAIN_TOPK_RETRIEVE) -> (int|None, remaining_args)."""
+    env = os.environ if env is None else env
+    pool = None
+    env_val = (env.get('BRAIN_TOPK_RETRIEVE') or '').strip()
+    if env_val:
+        try:
+            pool = int(env_val)
+        except ValueError as exc:
+            sys.stderr.write('invalid BRAIN_TOPK_RETRIEVE=%r (expected positive integer)\n' % env_val)
+            raise SystemExit(2) from exc
+        if pool < 1:
+            sys.stderr.write('invalid BRAIN_TOPK_RETRIEVE=%r (must be >= 1)\n' % env_val)
+            raise SystemExit(2)
+    rest = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ('--pool', '--topk-retrieve'):
+            if i + 1 >= len(args):
+                sys.stderr.write('%s requires a positive integer argument\n' % a)
+                raise SystemExit(2)
+            raw = args[i + 1]
+            i += 2
+        elif a.startswith('--pool=') or a.startswith('--topk-retrieve='):
+            flag, _, raw = a.partition('=')
+            a = flag
+            i += 1
+        else:
+            rest.append(a)
+            i += 1
+            continue
+        try:
+            pool = int(raw)
+        except ValueError as exc:
+            sys.stderr.write('invalid %s value %r (expected positive integer)\n' % (a, raw))
+            raise SystemExit(2) from exc
+        if pool < 1:
+            sys.stderr.write('invalid %s value %r (must be >= 1)\n' % (a, raw))
+            raise SystemExit(2)
+    return pool, rest
+
+
+def main():
+    args = sys.argv[1:]
+    literal_query = []
+    if '--' in args:
+        separator = args.index('--')
+        args, literal_query = args[:separator], args[separator + 1:]
+    if '-h' in args or '--help' in args:
+        print(__doc__)
+        return
+    if '--version' in args:
+        from sqlite_graph_memory import __version__
+        print('sgm-ask %s' % __version__)
+        return
+    pool, args = _parse_pool(args)
+    flags = {'--ask', '--graph', '--ab', '--ppr', '--rerank'}
+    for arg in args:
+        if arg.startswith('--') and arg not in flags:
+            print('sgm-ask: unknown option: %s' % arg, file=sys.stderr)
+            raise SystemExit(2)
+    ask = '--ask' in args
+    graph = '--graph' in args; ab = '--ab' in args
+    query = ' '.join([a for a in args if a not in flags] + literal_query)
+    if not query or not EMB.exists():
+        sys.stderr.write('need an embedding index (%s) and a query — run index_notes.py first\n' % EMB)
+        if query and not EMB.exists():
+            print('Stuck? Tell us what you were trying to do: %s' % FEEDBACK_URL, file=sys.stderr)
+        raise SystemExit(1)
+
+    dev = pick_device()
+    emb, meta = load_index()
+    enc = load_encoder(dev)
+    sims = query_sims(enc, emb, query)
+
+    # dense retrieve -> dedup by path (best chunk per file) -> top-K unique files
+    order = retrieve_candidates(sims, meta) if pool is None else retrieve_candidates(sims, meta, topk=pool)
+
+    # Graph expansion: follow 1-hop OUTGOING wikilinks from the top vector hits, pull in
+    # those neighbour notes (resolved to already-indexed chunks), then let the reranker
+    # decide if they're relevant. Bounded + opt-in (--graph) so base recall is untouched.
+    # Serendipity that the reranker keeps honest.
+    # CRASH-SAFETY: wrapped so ANY failure degrades to vector-only — worst case you get
+    # the old result, never an empty/broken recall.
+    # Graph expansion: 1-hop outgoing wikilinks from the top vector hits, bounded and
+    # opt-in (--graph / --ab) so base recall is untouched. Serendipity the reranker keeps honest.
+    base_order = list(order); added = []
+    if (graph or ab) and order:
+        added = expand_1hop(sims, meta, base_order)
+    graph_order = base_order + added; graph_set = set(added)
+
+    # PageRank lane (opt-in): a second ORDERING, not a candidate source. Crash-safe like the
+    # hop: any failure leaves ppr_stems empty and every list below keeps the reranker's order.
+    # Not in --ab: the A/B answers "does the 1-hop graph help?", and its rows in ab_recall
+    # carry no PPR column, so a lane on both arms would be logged as plain vector vs graph.
+    ppr_stems = []
+    if ab and ('--ppr' in args or ppr_enabled()):
+        sys.stderr.write('PPR lane is not applied in --ab (score it with eval/run_eval.py --ppr)\n')
+    elif order and ('--ppr' in args or ppr_enabled()):
+        ppr_stems = ppr_lane(meta, sims, base_order)
+
+    # dense order by default; the cross-encoder runs only when asked (--rerank / SGM_RERANK=1)
+    ce = load_reranker(dev) if rerank_enabled(argv=args) else None
+    def rerank(cand):
+        if not ppr_stems:
+            return rerank_candidates(ce, query, cand, meta, sims=sims)
+        full = rerank_candidates(ce, query, cand, meta, topn=None, sims=sims)   # fusion needs the tail
+        return fuse_ppr(full, meta, ppr_stems, TOPN)
+
+    # --ab: run BOTH paths in ONE process, diff, log. Answers "does graph REALLY help?"
+    if ab:
+        A = rerank(base_order); B = rerank(graph_order)
+        a_paths = {meta[i]['path'] for i, _ in A}
+        promoted = [(r, meta[i]['title']) for r, (i, _) in enumerate(B, 1)
+                    if i in graph_set]                        # graph notes that reached top-N
+        new_in_B = [(r, meta[i]['title']) for r, (i, _) in enumerate(B, 1)
+                    if meta[i]['path'] not in a_paths]        # any note B surfaced that A missed
+        out = [f'A/B RECALL: {query}',
+               f'(Direct={len(base_order)} vector / Associative=+{len(added)} graph; '
+               f'Associative promoted {len(new_in_B)} new notes into top-{TOPN}, {len(promoted)} of them via graph)', '',
+               '--- DIRECT memory (vector) ---']
+        for r, (i, sc) in enumerate(A, 1):
+            out.append('%2d. [%6.2f] %s' % (r, float(sc), meta[i]['title']))
+        out += ['', '--- ASSOCIATIVE memory (vector+graph) ---']
+        for r, (i, sc) in enumerate(B, 1):
+            mk = ('  <== +graph' if i in graph_set else
+                  ('  <== NEW' if meta[i]['path'] not in a_paths else ''))
+            out.append('%2d. [%6.2f] %s%s' % (r, float(sc), meta[i]['title'], mk))
+        text = '\n'.join(out)
+        try:
+            con = sqlite3.connect(str(AB_DB), timeout=3.0)
+            con.execute("""CREATE TABLE IF NOT EXISTS ab_recall(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, query TEXT,
+                cand_added INTEGER, new_in_top INTEGER, promoted_via_graph INTEGER,
+                promoted_titles TEXT, source TEXT)""")
+            con.execute("INSERT INTO ab_recall(ts,query,cand_added,new_in_top,promoted_via_graph,promoted_titles,source)"
+                        " VALUES(?,?,?,?,?,?,?)",
+                        (time.strftime('%Y-%m-%d %H:%M:%S'), query, len(added), len(new_in_B),
+                         len(promoted), '; '.join(t for _, t in promoted)[:1000],
+                         os.getenv('AB_SOURCE', 'work')))
+            con.commit(); con.close()
+        except Exception:
+            pass
+        jpath = os.getenv('BRAIN_AB_JSON')   # structured A/B for a dashboard
+        if jpath:
+            import json as _json
+            def _ser(lst):
+                return [{'rank': r, 'title': meta[i]['title'], 'score': round(float(sc), 2),
+                         'snippet': meta[i].get('snippet', '')[:200],
+                         'graph': i in graph_set,
+                         'new': meta[i]['path'] not in a_paths}
+                        for r, (i, sc) in enumerate(lst, 1)]
+            try:
+                Path(jpath).write_text(_json.dumps(
+                    {'query': query, 'added': len(added), 'new_in_top': len(new_in_B),
+                     'direct': _ser(A), 'associative': _ser(B)}, ensure_ascii=False), encoding='utf-8')
+            except Exception:
+                pass
+        _out = Path(os.getenv('BRAIN_ANSWER_OUT', '_brain_answer.txt'))
+        text = _with_notes(text)
+        _out.write_text(text, encoding='utf-8'); print(text)
+        maybe_star_prompt()
+        return
+
+    # GATE: wiki-graph helps THEME queries, hurts ENTITY/name queries -> skip graph for entities.
+    # Exception (issue #93): a superseded_by target still resolves even when gated, so an
+    # outdated note's replacement isn't dropped just because the query looks entity-like.
+    gated = graph and looks_like_entity(query)
+    if gated:
+        sys.stderr.write("wiki-graph gated OFF (entity-like query) -> Direct only, except superseded_by\n")
+        sup_added = expand_1hop(sims, meta, base_order, only_superseded=True)
+        order = base_order + sup_added
+        graph_set = set(sup_added)
+    else:
+        order = graph_order if graph else base_order
+    reranked = rerank(order)
+    scope = 'all' + (' /graph+%d' % len(graph_set) if graph else '') + (' /ppr' if ppr_stems else '')
+    lines = [f'QUERY: {query}', f'(scope={scope}; e5 {len(order)} files -> {"rerank" if ce is not None else "dense"}; {len(meta)} chunks)', '']
+    if ask:
+        lines.append('=== CONTEXT BUNDLE (paste to your agent) ===\n')
+        for i, sc in reranked[:8]:
+            m = meta[i]
+            hdr = "## %s  [%s] rr=%.2f%s" % (m['title'], m.get('date', ''), float(sc), ' +graph' if i in graph_set else '')
+            lines += [hdr, m['snippet'], '']
+    else:
+        for rank, (i, sc) in enumerate(reranked, 1):
+            m = meta[i]
+            gmark = ' +graph' if i in graph_set else ''
+            lines.append("%2d. [rr=%6.2f] [%s] %s%s" % (rank, float(sc), m.get('date', ''), m['title'], gmark))
+            lines.append("     %s" % m['snippet'][:140])
+    _out = Path(os.getenv('BRAIN_ANSWER_OUT', '_brain_answer.txt'))
+    _out.write_text(_with_notes('\n'.join(lines)), encoding='utf-8')
+    print(f'{len(reranked)} hits (scope={scope}) -> {_out}')
+
+
+if __name__ == '__main__':
+    main()
