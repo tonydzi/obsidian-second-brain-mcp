@@ -2,7 +2,7 @@
 
 **Obsidian second brain over MCP: your AI assistant searches and follows your notes**
 
-Second brain for Obsidian over MCP: Claude Code, Codex and Cursor look up your notes and follow the links between them. One SQLite file, MIT.
+Second brain for Obsidian over MCP: Claude Code, Codex and Cursor look up your notes and follow the links between them. Local index files, MIT.
 
 > **Variant notice.** This repository is the same code as [tonydzi/sqlite-graph-memory](https://github.com/tonydzi/sqlite-graph-memory) (the canonical project: issues, pull requests, releases and the PyPI package live there). It is published under this name as an open naming experiment: does the name help people who search GitHub for this find the tool? The numbers will be published either way. Install: `pip install 'sqlite-graph-memory[lite]'`.
 
@@ -136,7 +136,7 @@ Already installed with pip? Replace `uvx --python 3.12 --with ... sqlite-graph-m
 **Your agent forgets everything between sessions, and plain vector search gives it back
 flat, unrelated chunks. This gives it associative recall over your own markdown notes:
 vector search finds the entry points, the `[[wikilinks]]` you already wrote are the graph.
-One SQLite file, no graph database, no ETL pass, no server.**
+The index is a few local files: no graph database, no ETL pass, no server.**
 
 
 ## Quick start
@@ -347,7 +347,7 @@ exists so you can measure which one wins on your own notes.
 
 ## What it is
 
-Graph RAG on SQLite for AI agents — a working pilot, not a framework. It is the extracted
+Graph RAG over your markdown notes for AI agents — a working pilot, not a framework. It is the extracted
 memory layer of a personal "second brain" agent setup: vector search finds the entry
 points, the `[[wikilinks]]` you already wrote by hand are the graph, and dense similarity
 orders what the hop dragged in (a cross-encoder rerank is opt-in with `--rerank`; see below
@@ -675,7 +675,7 @@ Seven other changes were rejected by the same ruler, under one rule fixed in adv
 | Qwen3-Reranker-0.6B | title −0.111 nDCG at 12x the cost -> **rejected** |
 | BM25 + RRF hybrid | temporal −0.035 -> **merged switched off** (in the home pipeline, not in this package) |
 | heading-path prefix in every chunk | body −0.023, temporal −0.035 -> **reverted** |
-| `sqlite-vec` (vec0) | full scan 11.99 s vs 0.14 s for a plain SQLite table, and its ANN missed 1.2 hits of 60 -> vectors live in SQLite, **the extension does not** |
+| `sqlite-vec` (vec0) | full scan 11.99 s vs 0.14 s for a plain SQLite table, and its ANN missed 1.2 hits of 60 -> **rejected**; this package keeps vectors in a NumPy `.npy` file |
 | bi-temporal demotion of superseded notes | temporal +0.130 nDCG on a 41-question temporal set, but title −0.012 -> **merged behind a flag, default off** (in the home pipeline, not in this package) |
 
 The two rows marked "home pipeline" are not in this package: BM25 fusion and superseded-note
@@ -827,7 +827,7 @@ One click and an agent reads the repo, pulls out the patterns and helps you appl
 <summary>Copy the prompt (works in any agent: Gemini, Grok, a local model, your own CLI)</summary>
 
 ```text
-Read this repo: https://github.com/tonydzi/sqlite-graph-memory (“sqlite-graph-memory” - Graph RAG on SQLite for AI agents: vector retrieval + hand-curated wikilink graph + cross-encoder rerank, with a zero-token per-turn memory ledger. Working pilot). Work out what problem it actually solves, pull out the reusable patterns and help me apply them to my own setup. Start by asking what I am working on.
+Read this repo: https://github.com/tonydzi/sqlite-graph-memory (“sqlite-graph-memory” - Graph RAG over your markdown notes for AI agents: vector retrieval + hand-curated wikilink graph + cross-encoder rerank, with a zero-token per-turn memory ledger. Working pilot). Work out what problem it actually solves, pull out the reusable patterns and help me apply them to my own setup. Start by asking what I am working on.
 ```
 
 </details>
